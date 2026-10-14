@@ -1,6 +1,9 @@
 """
-Spartan FC - Plataforma de Estadísticas v7
+Spartan FC - Plataforma de Estadísticas v8
 ==========================================
+v8: Fase Regular / Copa de Oro / Copa de Plata, goleadores y próximos del
+    campeonato completo, marca de copa por equipo, fase por defecto, fix "Libre".
+
 CAMBIOS MAYORES:
 - Lectura desde Google Sheets (ya no Excel)
 - Soporte multi-fase: Regular, Copa de Oro, Copa de Plata
@@ -308,6 +311,18 @@ CUSTOM_CSS = """
   .footer-credit { text-align:center; color:#444; font-size:.68rem; line-height:1.4; margin-top:4px; }
   .footer-credit b { color:#666; font-weight:600; }
 
+  /* Copas */
+  .copa-tag { display:inline-block; padding:1px 7px; border-radius:6px; font-size:.65rem; font-weight:800;
+              letter-spacing:.04em; margin-left:6px; vertical-align:middle; text-transform:uppercase; }
+  .copa-tag.oro { background:#f5c518; color:#0b0b0b; }
+  .copa-tag.plata { background:#c9ccd1; color:#0b0b0b; }
+  .copa-legend { margin-top:10px; font-size:.75rem; color:#888; }
+  .group-title { color:var(--gold); font-weight:800; font-size:.95rem; margin:14px 0 6px;
+                 text-transform:uppercase; letter-spacing:.06em; }
+  .libre-line { font-size:.78rem; color:#777; margin:-2px 0 8px 4px; }
+  .no-spartan-note { padding:10px 14px; background:#161616; border:1px solid #2a2a2a; border-radius:10px;
+                     color:#aaa; font-size:.85rem; margin-bottom:6px; }
+
   footer, #MainMenu { visibility:hidden; }
 
   /* Histórico */
@@ -388,7 +403,9 @@ def _clean(v) -> str:
 def _parse_players(cell: str) -> list[str]:
     if not cell:
         return []
-    return [p.strip() for p in cell.replace(";", ",").replace("\n", ",").split(",") if p.strip()]
+    import re
+    # Normaliza espacios dobles ("MARCOS  CORTES GOMEZ" == "MARCOS CORTES GOMEZ")
+    return [re.sub(r"\s+", " ", p).strip() for p in cell.replace(";", ",").replace("\n", ",").split(",") if p.strip()]
 
 def _fecha_num(f: str) -> int:
     import re
@@ -435,8 +452,14 @@ def load_results(serie: str) -> pd.DataFrame:
         if col in df.columns:
             df[col] = df[col].map(_clean)
 
-    # Eliminar filas sin Fase
-    df = df[df["Fase"] != ""].reset_index(drop=True)
+    # Goles como número (una celda con texto no rompe la tabla)
+    for col in ["Goles L", "Goles V"]:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    # Eliminar filas sin Fase o sin equipos (filas vacías creadas por adelantado)
+    df = df[df["Fase"] != ""]
+    df = df[(df["Local"] != "") | (df["Visita"] != "")].reset_index(drop=True)
 
     return df
 
@@ -719,12 +742,14 @@ def compute_standings(df: pd.DataFrame, penalizaciones: dict[str, int] | None = 
     )
     for _, row in df.iterrows():
         local, visita = _clean(row["Local"]), _clean(row["Visita"])
+        if not local or not visita or _is_libre(local) or _is_libre(visita):
+            continue
+        # Registrar a ambos equipos aunque el partido no se haya jugado:
+        # así una copa recién cargada muestra su tabla con todos en cero
+        stats.setdefault(local, stats[local])
+        stats.setdefault(visita, stats[visita])
         gl, gv = row.get("Goles L"), row.get("Goles V")
         if pd.isna(gl) or pd.isna(gv):
-            continue
-        if "LIBRE" in local.upper() or "LIBRE" in visita.upper():
-            continue
-        if not local or not visita:
             continue
         gl, gv = int(gl), int(gv)
         for t in (local, visita):
@@ -764,7 +789,7 @@ def compute_standings(df: pd.DataFrame, penalizaciones: dict[str, int] | None = 
 
     tabla = (
         pd.DataFrame(rows)
-        .sort_values(["Pts", "DIF", "GF"], ascending=[False, False, False])
+        .sort_values(["Pts", "DIF", "GF", "Equipo"], ascending=[False, False, False, True])
         .reset_index(drop=True)
     )
     tabla.insert(0, "Pos", tabla.index + 1)
@@ -782,8 +807,8 @@ def compute_individual_stats(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFra
 
     def make_df(d, col):
         df_out = (
-            pd.DataFrame(d.items(), columns=["Jugador", col])
-            .sort_values(col, ascending=False)
+            pd.DataFrame(list(d.items()), columns=["Jugador", col])
+            .sort_values([col, "Jugador"], ascending=[False, True])
             .reset_index(drop=True)
         )
         if not df_out.empty:
@@ -793,37 +818,124 @@ def compute_individual_stats(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFra
     return make_df(goles, "Goles"), make_df(asists, "Asistencias")
 
 
+# --------------------------------------------------------------------------- #
+# Etapas del campeonato
+#   Fase Regular  = filas con Fase "Regular", "Grupo A", "Grupo B", ...
+#   Copa de Oro / Copa de Plata / cualquier otra fase = etapa propia
+# --------------------------------------------------------------------------- #
+
+ETAPA_REGULAR = "Regular"
+ETAPA_ORDEN = {ETAPA_REGULAR: 0, "Copa de Oro": 1, "Copa de Plata": 2}
+
+
+def _is_libre(name) -> bool:
+    return _clean(name).upper() == "LIBRE"
+
+
+def etapa_de(fase) -> str:
+    f = _clean(fase)
+    if f.lower() == "regular" or f.lower().startswith("grupo"):
+        return ETAPA_REGULAR
+    return f
+
+
+def etapa_label(etapa: str) -> str:
+    return "Fase Regular" if etapa == ETAPA_REGULAR else etapa
+
+
+def _with_etapa(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df["_etapa"] = df["Fase"].map(etapa_de) if "Fase" in df.columns else ETAPA_REGULAR
+    return df
+
+
+def get_etapas(df: pd.DataFrame) -> list[str]:
+    """Etapas con al menos un partido cargado (Local y Visita completos)."""
+    if df.empty:
+        return [ETAPA_REGULAR]
+    d = _with_etapa(df)
+    d = d[(d["Local"] != "") & (d["Visita"] != "")]
+    vistas = list(dict.fromkeys(d["_etapa"].tolist()))
+    if not vistas:
+        return [ETAPA_REGULAR]
+    return sorted(vistas, key=lambda e: (ETAPA_ORDEN.get(e, 9), vistas.index(e)))
+
+
+def filter_by_etapa(df: pd.DataFrame, etapa: str) -> pd.DataFrame:
+    if df.empty:
+        return df
+    d = _with_etapa(df)
+    return d[d["_etapa"] == etapa].drop(columns="_etapa").reset_index(drop=True)
+
+
+def subgrupos(df_etapa: pd.DataFrame) -> list[str]:
+    """Fases dentro de una etapa (ej. ['Grupo A', 'Grupo B'] o ['Regular'])."""
+    if df_etapa.empty or "Fase" not in df_etapa.columns:
+        return []
+    return [f for f in dict.fromkeys(df_etapa["Fase"].tolist()) if f]
+
+
+def equipos_por_copa(df: pd.DataFrame) -> dict[str, str]:
+    """{'Julieta': 'Oro', 'Spartan F.C.': 'Plata', ...} según el fixture de las copas."""
+    out: dict[str, str] = {}
+    if df.empty:
+        return out
+    d = _with_etapa(df)
+    for etapa, tag in (("Copa de Oro", "Oro"), ("Copa de Plata", "Plata")):
+        for _, row in d[d["_etapa"] == etapa].iterrows():
+            for t in (row["Local"], row["Visita"]):
+                if t and not _is_libre(t):
+                    out[t] = tag
+    return out
+
+
 def get_spartan_matches(df: pd.DataFrame):
+    """Partidos de Spartan ordenados por etapa y fecha. Ignora las fechas libres."""
+    if df.empty:
+        return [], []
+    d = _with_etapa(df)
     mask = (
-        df["Local"].str.contains(SPARTAN_NAME, na=False) |
-        df["Visita"].str.contains(SPARTAN_NAME, na=False)
+        d["Local"].str.contains(SPARTAN_NAME, na=False, regex=False) |
+        d["Visita"].str.contains(SPARTAN_NAME, na=False, regex=False)
     )
-    spartan = df[mask].copy()
+    spartan = d[mask].copy()
+    spartan = spartan[~(spartan["Local"].map(_is_libre) | spartan["Visita"].map(_is_libre))]
+    spartan["_rank"] = spartan["_etapa"].map(lambda e: ETAPA_ORDEN.get(e, 9))
     spartan["_fn"] = spartan["Fecha"].map(_fecha_num)
-    spartan = spartan.sort_values("_fn")
+    spartan["_orig"] = range(len(spartan))
+    spartan = spartan.sort_values(["_rank", "_fn", "_orig"])
 
     played, upcoming = [], []
     for _, row in spartan.iterrows():
         is_local = SPARTAN_NAME in str(row["Local"])
         rival = row["Visita"] if is_local else row["Local"]
+        base = {
+            "Fecha": _clean(row["Fecha"]), "Rival": _clean(rival),
+            "Fase": _clean(row.get("Fase", "")), "Etapa": row["_etapa"],
+        }
         gl = row.get("Goles L")
         gv = row.get("Goles V")
         if pd.notna(gl) and pd.notna(gv):
             gf = int(gl) if is_local else int(gv)
             gc = int(gv) if is_local else int(gl)
             res = "G" if gf > gc else ("E" if gf == gc else "P")
-            played.append({
-                "Fecha": _clean(row["Fecha"]), "Rival": _clean(rival),
-                "Local": is_local, "GF": gf, "GC": gc, "Res": res,
-            })
+            played.append({**base, "Local": is_local, "GF": gf, "GC": gc, "Res": res})
         else:
-            dia = row.get("Día") if "Día" in df.columns and pd.notna(row.get("Día")) else None
-            hora = _clean(row.get("Hora", "")) if "Hora" in df.columns else None
-            upcoming.append({
-                "Fecha": _clean(row["Fecha"]), "Rival": _clean(rival),
-                "EsLocal": is_local, "Dia": dia, "Hora": hora or None,
-            })
+            dia = row.get("Día") if "Día" in d.columns and pd.notna(row.get("Día")) else None
+            hora = _clean(row.get("Hora", "")) if "Hora" in d.columns else None
+            upcoming.append({**base, "EsLocal": is_local, "Dia": dia, "Hora": hora or None})
     return played, upcoming
+
+
+def default_etapa(etapas: list[str], played: list[dict], upcoming: list[dict]) -> str:
+    """La etapa que Spartan está jugando ahora: la de su próximo partido o, si no hay, la del último."""
+    for m in upcoming:
+        if m["Etapa"] in etapas:
+            return m["Etapa"]
+    for m in reversed(played):
+        if m["Etapa"] in etapas:
+            return m["Etapa"]
+    return etapas[0]
 
 
 def compute_evolution(played: list[dict]) -> tuple[list[str], list[int]]:
@@ -834,21 +946,6 @@ def compute_evolution(played: list[dict]) -> tuple[list[str], list[int]]:
         fechas.append(m["Fecha"])
         pts_acum.append(acc)
     return fechas, pts_acum
-
-
-def get_fases_con_datos(df: pd.DataFrame) -> list[str]:
-    """Devuelve las fases que tienen al menos 1 fila con datos."""
-    if df.empty or "Fase" not in df.columns:
-        return ["Regular"]
-    fases = df["Fase"].unique().tolist()
-    return [f for f in fases if f and str(f).strip()]
-
-
-def filter_by_fase(df: pd.DataFrame, fase: str) -> pd.DataFrame:
-    """Filtra DataFrame por fase."""
-    if "Fase" not in df.columns:
-        return df
-    return df[df["Fase"] == fase].reset_index(drop=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -991,24 +1088,30 @@ def render_kpis(tabla: pd.DataFrame, played: list[dict]):
     st.markdown(kpis_html, unsafe_allow_html=True)
 
 
-def render_standings(tabla: pd.DataFrame, corte_pos: int | None = None, corte_labels: tuple[str, str] | None = None):
-    """Renderiza tabla de posiciones con línea de corte opcional."""
+def render_standings(tabla: pd.DataFrame, corte_pos: int | None = None,
+                     corte_labels: tuple[str, str] | None = None,
+                     copa_tags: dict[str, str] | None = None):
+    """Tabla de posiciones.
+    corte_pos/corte_labels: línea de clasificación proyectada (antes de conocer las copas).
+    copa_tags: {equipo: 'Oro'|'Plata'} cuando las copas ya están definidas.
+    """
     if tabla.empty:
-        st.info("Sin partidos jugados aún.")
+        st.info("Sin partidos cargados aún.")
         return
 
-    medal = {1: "🥇", 2: "🥈", 3: "🥉"}
-    html = '<table class="standings-table"><thead><tr>'
+    hay_jugados = int(tabla["PJ"].sum()) > 0
+    medal = {1: "🥇", 2: "🥈", 3: "🥉"} if hay_jugados else {}
+    html = ""
+    if corte_pos and corte_labels:
+        html += f'<div class="cutline-label oro">🏆 {corte_labels[0]}</div>'
+    html += '<table class="standings-table"><thead><tr>'
     for col in ["#", "Equipo", "PJ", "PG", "PE", "PP", "GF", "GC", "DIF", "Pts"]:
         html += f"<th>{col}</th>"
     html += "</tr></thead><tbody>"
 
-    # Etiqueta de zona arriba de la tabla si hay corte
-    if corte_pos and corte_labels:
-        html = f'<div class="cutline-label oro">🏆 {corte_labels[0]}</div>' + html
-
     penalizados = []
     tiene_penal_col = "Penalizado" in tabla.columns
+    n = len(tabla)
 
     for _, row in tabla.iterrows():
         is_spartan = SPARTAN_NAME in row["Equipo"]
@@ -1021,20 +1124,22 @@ def render_standings(tabla: pd.DataFrame, corte_pos: int | None = None, corte_la
         if es_penalizado:
             penalizados.append(row["Equipo"])
 
-        # Clase de fila
         tr_classes = []
         if is_spartan:
             tr_classes.append("row-spartan")
-        if corte_pos and pos == corte_pos:
+        con_corte = bool(corte_pos and pos == corte_pos and pos < n)
+        if con_corte:
             tr_classes.append("cutline-row")
-        tr_class = " ".join(tr_classes)
 
         nombre_eq = row["Equipo"]
         if es_penalizado:
             nombre_eq += ' <span class="penal-mark">*</span>'
+        if copa_tags and row["Equipo"] in copa_tags:
+            tag = copa_tags[row["Equipo"]]
+            nombre_eq += f' <span class="copa-tag {tag.lower()}">{tag}</span>'
         equipo_str = f"⚔️ {nombre_eq}" if is_spartan else nombre_eq
 
-        html += f'<tr class="{tr_class}">'
+        html += f'<tr class="{" ".join(tr_classes)}">'
         html += f"<td>{pos_str}</td>"
         html += f"<td>{equipo_str}</td>"
         for col in ["PJ", "PG", "PE", "PP", "GF", "GC"]:
@@ -1043,14 +1148,12 @@ def render_standings(tabla: pd.DataFrame, corte_pos: int | None = None, corte_la
         html += f"<td><b>{int(row['Pts'])}</b></td>"
         html += "</tr>"
 
-        # Insertar etiqueta de zona después de la línea de corte
-        if corte_pos and pos == corte_pos and corte_labels:
+        if con_corte and corte_labels:
             html += f'<tr><td colspan="10"><div class="cutline-label plata">🥈 {corte_labels[1]}</div></td></tr>'
 
     html += "</tbody></table>"
     st.markdown(html, unsafe_allow_html=True)
 
-    # Nota al pie si hay penalizados
     if penalizados:
         if len(penalizados) == 1:
             equipos_txt = penalizados[0]
@@ -1072,10 +1175,16 @@ def render_fixture(df: pd.DataFrame):
     if df.empty:
         st.info("Sin partidos cargados.")
         return
-    for fecha, grupo in df.groupby("Fecha", sort=False):
-        st.markdown(f'<span class="fecha-chip">{fecha}</span>', unsafe_allow_html=True)
+    varios = len(subgrupos(df)) > 1
+    for (fecha, fase), grupo in df.groupby(["Fecha", "Fase"], sort=False):
+        chip = f"{fecha} · {fase}" if varios else fecha
+        st.markdown(f'<span class="fecha-chip">{chip}</span>', unsafe_allow_html=True)
+        libres = []
         for _, row in grupo.iterrows():
             local, visita = _clean(row["Local"]), _clean(row["Visita"])
+            if _is_libre(local) or _is_libre(visita):
+                libres.append(visita if _is_libre(local) else local)
+                continue
             gl, gv = _fmt(row.get("Goles L")), _fmt(row.get("Goles V"))
             is_spartan = SPARTAN_NAME in local or SPARTAN_NAME in visita
             played = gl != "-" and gv != "-"
@@ -1089,6 +1198,9 @@ def render_fixture(df: pd.DataFrame):
                 f'</div>',
                 unsafe_allow_html=True,
             )
+        for eq in libres:
+            if eq:
+                st.markdown(f'<div class="libre-line">Libre: {_hl(eq)}</div>', unsafe_allow_html=True)
 
 
 def render_upcoming(upcoming: list[dict]):
@@ -1108,10 +1220,14 @@ def render_upcoming(upcoming: list[dict]):
         visita_name = m["Rival"] if m["EsLocal"] else SPARTAN_NAME
         condicion = "🏠 Local" if m["EsLocal"] else "✈️ Visita"
 
-        info_parts = [m["Fecha"]]
+        fase = m.get("Fase", "")
+        info_parts = [f"{fase} · {m['Fecha']}" if fase and fase != "Regular" else m["Fecha"]]
         if m.get("Dia"):
             try:
-                fecha_dt = pd.to_datetime(m["Dia"])
+                dia_txt = str(m["Dia"]).strip()
+                # Google Sheets (Chile) exporta dd/mm/aaaa; ISO (aaaa-mm-dd) se lee tal cual
+                es_iso = len(dia_txt) >= 10 and dia_txt[4] == "-"
+                fecha_dt = pd.to_datetime(dia_txt, dayfirst=not es_iso)
                 if pd.notna(fecha_dt):
                     info_parts.append(f"{dias_semana[fecha_dt.weekday()]} {fecha_dt.day} {meses[fecha_dt.month]}")
             except Exception:
@@ -1166,7 +1282,7 @@ def render_individuals(goleadores: pd.DataFrame, asistencias: pd.DataFrame):
 
 def render_evolution(played: list[dict], categoria: str):
     if len(played) < 1:
-        st.info("Se necesitan al menos 2 fechas jugadas para mostrar la evolución.")
+        st.info("Spartan aún no tiene partidos jugados en esta fase.")
         return
 
     fechas, pts = compute_evolution(played)
@@ -1398,32 +1514,85 @@ def render_historico_tab(serie: str):
 # Tab Estadísticas
 # --------------------------------------------------------------------------- #
 
-def render_estadisticas_tab(df_fase: pd.DataFrame, titulo: str, penalizaciones: dict[str, int] | None = None,
-                            corte_pos: int | None = None, corte_labels: tuple[str, str] | None = None):
-    """Renderiza tab Estadísticas con sus sub-tabs."""
-    tabla = compute_standings(df_fase, penalizaciones)
-    gol, asist = compute_individual_stats(df_fase)
-    played, upcoming = get_spartan_matches(df_fase)
+def _cortes(serie: str, fase: str) -> tuple[int | None, tuple[str, str] | None]:
+    """Línea de clasificación proyectada para la fase regular (antes de cargar las copas)."""
+    if serie == "35" and fase == "Regular":
+        return CLASIFICACION["35"]["corte_oro"], ("Zona Copa de Oro", "Zona Copa de Plata")
+    if serie == "45" and fase.lower().startswith("grupo"):
+        return CLASIFICACION["45"]["corte_oro_por_grupo"], ("Clasifican a Copa de Oro", "Copa de Plata (salvo mejor 4°)")
+    return None, None
 
-    spartan_row = tabla[tabla["Equipo"].str.contains(SPARTAN_NAME, na=False)]
-    if not spartan_row.empty and int(spartan_row.iloc[0]["Pos"]) == 1:
-        render_leader_banner()
 
-    render_kpis(tabla, played)
+def render_estadisticas_tab(df_all: pd.DataFrame, serie: str, etapa: str,
+                            penalizaciones: dict[str, dict[str, int]]):
+    """Tab Estadísticas.
+    Por etapa: tablas, KPIs, fixture y evolución.
+    Campeonato completo: racha, goleadores, asistencias y próximos partidos.
+    """
+    df_etapa = filter_by_etapa(df_all, etapa)
+    grupos = subgrupos(df_etapa)
+
+    # Una tabla por grupo (Fase Regular de la 45 = Grupo A y Grupo B)
+    tablas: dict[str, pd.DataFrame] = {}
+    for g in grupos:
+        penal = dict(penalizaciones.get(g, {}))
+        if etapa == ETAPA_REGULAR and g != "Regular":
+            penal = {**penalizaciones.get("Regular", {}), **penal}
+        tablas[g] = compute_standings(df_etapa[df_etapa["Fase"] == g], penal)
+
+    # El grupo de Spartan va primero
+    grupo_spartan = next(
+        (g for g, t in tablas.items() if t["Equipo"].str.contains(SPARTAN_NAME, regex=False).any()),
+        None,
+    )
+    orden = ([grupo_spartan] if grupo_spartan else []) + [g for g in grupos if g != grupo_spartan]
+
+    played_all, upcoming_all = get_spartan_matches(df_all)
+    played_etapa = [m for m in played_all if m["Etapa"] == etapa]
+
+    if grupo_spartan:
+        t = tablas[grupo_spartan]
+        fila = t[t["Equipo"].str.contains(SPARTAN_NAME, regex=False)].iloc[0]
+        if int(fila["Pos"]) == 1 and int(fila["PJ"]) > 0:
+            render_leader_banner()
+        render_kpis(t, played_all)
+    else:
+        st.markdown(
+            f'<div class="no-spartan-note">Spartan F.C. no disputa la {etapa_label(etapa)}. '
+            f'Aquí puedes seguir su tabla y resultados.</div>',
+            unsafe_allow_html=True,
+        )
     st.markdown("")
 
     sub_tabs = st.tabs(["📊 Posiciones", "📅 Fixture", "⭐ Individuales", "📈 Evolución", "🔜 Próximos"])
 
+    copa_tags = equipos_por_copa(df_all) if etapa == ETAPA_REGULAR else {}
+
     with sub_tabs[0]:
-        render_standings(tabla, corte_pos, corte_labels)
+        for g in orden:
+            if len(orden) > 1:
+                st.markdown(f'<div class="group-title">{g}</div>', unsafe_allow_html=True)
+            if copa_tags:
+                render_standings(tablas[g], copa_tags=copa_tags)
+            else:
+                corte_pos, corte_labels = _cortes(serie, g)
+                render_standings(tablas[g], corte_pos, corte_labels)
+        if copa_tags:
+            st.markdown(
+                '<div class="copa-legend"><span class="copa-tag oro">Oro</span> '
+                '<span class="copa-tag plata">Plata</span> copa que disputa cada equipo</div>',
+                unsafe_allow_html=True,
+            )
     with sub_tabs[1]:
-        render_fixture(df_fase)
+        render_fixture(df_etapa)
     with sub_tabs[2]:
+        st.caption("Campeonato completo: suma todas las fases.")
+        gol, asist = compute_individual_stats(df_all)
         render_individuals(gol, asist)
     with sub_tabs[3]:
-        render_evolution(played, titulo)
+        render_evolution(played_etapa, f"Serie {serie} · {etapa_label(etapa)}")
     with sub_tabs[4]:
-        render_upcoming(upcoming)
+        render_upcoming(upcoming_all)
 
 
 # --------------------------------------------------------------------------- #
@@ -1474,48 +1643,33 @@ def main():
     if df_resultados.empty:
         st.warning("No se encontraron datos de resultados para esta serie. Verifica que la pestaña del Google Sheet tenga datos.")
 
-    # Detectar fases con datos
-    fases = get_fases_con_datos(df_resultados)
+    # Etapas con partidos cargados: Fase Regular, Copa de Oro, Copa de Plata...
+    etapas = get_etapas(df_resultados)
+    played_all, upcoming_all = get_spartan_matches(df_resultados)
+    etapa_inicial = default_etapa(etapas, played_all, upcoming_all)
 
-    # Selector de fase (solo si hay más de una)
-    fase_seleccionada = fases[0] if fases else "Regular"
-    if len(fases) > 1:
+    etapa = etapa_inicial
+    if len(etapas) > 1:
         st.markdown('<div class="selector-container">', unsafe_allow_html=True)
         st.markdown('<div class="selector-label">Fase</div>', unsafe_allow_html=True)
-        fase_seleccionada = st.selectbox(
+        etapa = st.selectbox(
             "Fase",
-            options=fases,
+            options=etapas,
+            index=etapas.index(etapa_inicial),
+            format_func=etapa_label,
             label_visibility="collapsed",
-            key="fase_selector"
+            key=f"etapa_selector_{serie}",
         )
         st.markdown('</div>', unsafe_allow_html=True)
-
-    # Filtrar datos por fase
-    df_fase = filter_by_fase(df_resultados, fase_seleccionada)
-
-    # Penalizaciones de esta fase
-    penal_fase = penalizaciones_data.get(fase_seleccionada, {})
-
-    # Determinar línea de corte de clasificación
-    corte_pos = None
-    corte_labels = None
-
-    if serie == "35" and fase_seleccionada == "Regular":
-        corte_pos = CLASIFICACION["35"]["corte_oro"]
-        corte_labels = ("Zona Copa de Oro", "Zona Copa de Plata")
-    elif serie == "45" and fase_seleccionada in ("Grupo A", "Grupo B"):
-        corte_pos = CLASIFICACION["45"]["corte_oro_por_grupo"]
-        corte_labels = ("Clasifican a Copa de Oro", "Copa de Plata")
 
     # 5 Tabs principales
     main_tabs = st.tabs(["📊 Estadísticas", "👥 Plantel", "🎂 Cumpleaños", "🟥 Tarjetas", "📜 Histórico"])
 
     with main_tabs[0]:
-        if not df_fase.empty:
-            titulo = f"Serie {serie} · {fase_seleccionada}"
-            render_estadisticas_tab(df_fase, titulo, penal_fase, corte_pos, corte_labels)
+        if not df_resultados.empty:
+            render_estadisticas_tab(df_resultados, serie, etapa, penalizaciones_data)
         else:
-            st.info(f"No hay partidos cargados en {fase_seleccionada}.")
+            st.info("No hay partidos cargados.")
 
     with main_tabs[1]:
         if not df_players.empty:
