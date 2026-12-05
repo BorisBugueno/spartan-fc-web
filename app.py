@@ -1,6 +1,9 @@
 """
-Spartan FC - Plataforma de Estadísticas v8
+Spartan FC - Plataforma de Estadísticas v9
 ==========================================
+v9: Fixture con detalle desplegable en partidos de Spartan (goles, asistencias
+    y expulsiones; nueva columna "Rojas Spartan"), Evolución por posición en la
+    tabla (puntos entre paréntesis) y se elimina la pestaña Tarjetas.
 v8: Fase Regular / Copa de Oro / Copa de Plata, goleadores y próximos del
     campeonato completo, marca de copa por equipo, fase por defecto, fix "Libre".
 
@@ -35,6 +38,7 @@ SPONSOR_MP = ROOT / "assets" / "sponsor_mprental.png"
 SPONSOR_INK = ROOT / "assets" / "sponsor_inkubiertos.png"
 SPONSOR_BAL = ROOT / "assets" / "sponsor_baldomeros.png"
 SPARTAN_NAME = "Spartan F.C."
+COL_ROJAS = "Rojas Spartan"  # columna de expulsiones por partido en Serie35 / Serie45
 
 # Google Sheets
 SHEET_ID = "1_lK-mtx_597lNrQ3g-9SjQAw_KBUut9NxcIs9Oulrmw"
@@ -261,16 +265,6 @@ CUSTOM_CSS = """
   .birthday-name { font-weight:700; color:#fff; font-size:.9rem; }
   .birthday-date { color:#f5c518; font-size:.85rem; font-weight:700; }
 
-  /* Tabla tarjetas rojas */
-  .cards-table { width:100%; border-collapse:collapse; font-size:.88rem; }
-  .cards-table thead { background:#2a2a2a; border-bottom:2px solid #e63946; }
-  .cards-table th { padding:8px 10px; text-align:left; color:#e63946; font-size:.75rem; font-weight:700; text-transform:uppercase; }
-  .cards-table th:last-child { width:80px; text-align:center; }
-  .cards-table td { padding:8px 10px; border-bottom:1px solid #1a1a1a; }
-  .cards-table tr:last-child td { border-bottom:none; }
-  .cards-table tr:hover { background:#161616; }
-  .cards-count { text-align:center; font-weight:800; color:#e63946; font-size:1.1rem; }
-
   /* Tarjetas partido */
   .match-card { background:var(--grey); border:1px solid #2a2a2a; border-left:4px solid var(--gold); border-radius:10px; padding:10px 14px; margin-bottom:8px; display:grid; grid-template-columns:1fr auto 1fr; gap:10px; align-items:center; font-size:.95rem; }
   .match-card.spartan { border-left-color:var(--red); }
@@ -280,6 +274,29 @@ CUSTOM_CSS = """
   .score { background:var(--black); color:var(--gold); border:1px solid var(--gold); border-radius:6px; padding:2px 10px; font-weight:800; min-width:60px; text-align:center; }
   .score.pending { color:#555; border-color:#333; }
   .spartan-name  { color:var(--red); font-weight:700; }
+
+  /* Detalle desplegable de partidos de Spartan (Fixture) */
+  details.match-detail { margin-bottom:8px; }
+  details.match-detail > summary { list-style:none; cursor:pointer; }
+  details.match-detail > summary::-webkit-details-marker { display:none; }
+  details.match-detail > summary .match-card { margin-bottom:0; }
+  details.match-detail[open] > summary .match-card { border-radius:10px 10px 0 0; }
+  .detail-hint { grid-column:1 / -1; text-align:center; font-size:.7rem; color:#888;
+                 margin-top:-4px; letter-spacing:.03em; }
+  .detail-hint .chev { display:inline-block; transition:transform .2s; }
+  details.match-detail[open] .detail-hint .chev { transform:rotate(180deg); }
+  .match-detail-body { background:#161616; border:1px solid #2a2a2a; border-top:none;
+                       border-left:4px solid var(--red); border-radius:0 0 10px 10px;
+                       padding:10px 14px; font-size:.85rem; }
+  .md-section { margin-bottom:8px; }
+  .md-section:last-child { margin-bottom:0; }
+  .md-title { color:var(--gold); font-size:.7rem; font-weight:800; text-transform:uppercase;
+              letter-spacing:.08em; margin-bottom:3px; }
+  .md-section.red .md-title { color:#f87171; }
+  .md-item { display:flex; justify-content:space-between; gap:8px; padding:2px 0; color:#ddd; }
+  .md-count { color:var(--gold); font-weight:800; }
+  .md-empty { color:#666; font-size:.8rem; }
+  .md-note { color:#888; font-size:.74rem; font-style:italic; margin-top:2px; }
 
   /* Chips */
   .fecha-chip { display:inline-block; background:var(--gold); color:var(--black); padding:4px 12px; border-radius:999px; font-weight:800; font-size:.82rem; margin:14px 0 8px; letter-spacing:.05em; }
@@ -407,6 +424,23 @@ def _parse_players(cell: str) -> list[str]:
     # Normaliza espacios dobles ("MARCOS  CORTES GOMEZ" == "MARCOS CORTES GOMEZ")
     return [re.sub(r"\s+", " ", p).strip() for p in cell.replace(";", ",").replace("\n", ",").split(",") if p.strip()]
 
+def _is_autogol(name: str) -> bool:
+    return name.strip().upper().replace(" ", "") in ("AUTOGOL", "AUTO-GOL", "AG")
+
+
+def _count_players(cell: str) -> list[tuple[str, int]]:
+    """'A, B, A' -> [('A', 2), ('B', 1)] respetando el orden de aparición."""
+    counts: dict[str, int] = {}
+    for p in _parse_players(cell):
+        counts[p] = counts.get(p, 0) + 1
+    return list(counts.items())
+
+
+def _nice_name(name: str) -> str:
+    """'VIANCO CICARDINI GARAY' -> 'Vianco Cicardini Garay'."""
+    return "Autogol (rival)" if _is_autogol(name) else name.title()
+
+
 def _fecha_num(f: str) -> int:
     import re
     m = re.search(r"\d+", f)
@@ -447,8 +481,15 @@ def load_results(serie: str) -> pd.DataFrame:
     # Limpiar filas separadoras
     df = df[df["Local"].astype(str).str.strip() != "---"].copy()
 
+    # Columna de expulsiones por partido. Acepta variantes del encabezado.
+    for col in list(df.columns):
+        c = str(col).strip().lower()
+        if col != COL_ROJAS and ("roja" in c or "expuls" in c):
+            df = df.rename(columns={col: COL_ROJAS})
+            break
+
     # Limpiar columnas de texto
-    for col in ["Fase", "Fecha", "Local", "Visita", "Goles Spartan", "Asistencia Spartan", "Hora"]:
+    for col in ["Fase", "Fecha", "Local", "Visita", "Goles Spartan", "Asistencia Spartan", COL_ROJAS, "Hora"]:
         if col in df.columns:
             df[col] = df[col].map(_clean)
 
@@ -489,8 +530,6 @@ def load_players(serie: str) -> pd.DataFrame:
             col_map[col] = "RUT"
         elif "NACIMIENTO" in col_upper or "FECHA DE NACI" in col_upper:
             col_map[col] = "FECHA DE NACIMIENTO"
-        elif "TARJETA" in col_upper and "ROJA" in col_upper:
-            col_map[col] = "TARJETAS ROJAS"
         elif "NOMBRE COMPLETO" in col_upper:
             col_map[col] = "NOMBRE COMPLETO"
 
@@ -535,7 +574,6 @@ def load_players(serie: str) -> pd.DataFrame:
 
     df["Numero"] = pd.to_numeric(df["NÚMERO DE CAMISETA"], errors="coerce").fillna(0)
     df["FechaNac"] = pd.to_datetime(df["FECHA DE NACIMIENTO"], errors="coerce", dayfirst=True)
-    df["TarjetasRojas"] = pd.to_numeric(df["TARJETAS ROJAS"], errors="coerce").fillna(0).astype(int)
 
     pos_order = {"POR": 1, "DEF": 2, "MED": 3, "DEL": 4, "DT": 5, "Ayudante": 6}
     df["PosOrden"] = df["Posicion"].map(lambda x: pos_order.get(x.upper() if isinstance(x, str) else x, 99))
@@ -801,6 +839,8 @@ def compute_individual_stats(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFra
     asists: dict[str, int] = defaultdict(int)
     for _, row in df.iterrows():
         for p in _parse_players(_clean(row.get("Goles Spartan", ""))):
+            if _is_autogol(p):
+                continue  # el autogol del rival no es de un jugador de Spartan
             goles[p] += 1
         for p in _parse_players(_clean(row.get("Asistencia Spartan", ""))):
             asists[p] += 1
@@ -938,14 +978,59 @@ def default_etapa(etapas: list[str], played: list[dict], upcoming: list[dict]) -
     return etapas[0]
 
 
-def compute_evolution(played: list[dict]) -> tuple[list[str], list[int]]:
-    fechas, pts_acum = [], []
-    acc = 0
-    for m in played:
-        acc += 3 if m["Res"] == "G" else (1 if m["Res"] == "E" else 0)
-        fechas.append(m["Fecha"])
-        pts_acum.append(acc)
-    return fechas, pts_acum
+def penal_de_grupo(penalizaciones: dict[str, dict[str, int]], etapa: str, grupo: str) -> dict[str, int]:
+    """Penalizaciones que aplican a la tabla de un grupo (misma regla en Posiciones y Evolución)."""
+    penal = dict(penalizaciones.get(grupo, {}))
+    if etapa == ETAPA_REGULAR and grupo != "Regular":
+        penal = {**penalizaciones.get("Regular", {}), **penal}
+    return penal
+
+
+def compute_position_evolution(df_grupo: pd.DataFrame, penal: dict[str, int]) -> list[dict]:
+    """Posición y puntos de Spartan en la tabla de su grupo después de cada fecha jugada.
+
+    Incluye las fechas en que Spartan quedó libre (Res = 'L') o tiene su partido
+    pendiente (Res = '-'), porque la tabla se mueve igual con los otros resultados.
+    """
+    if df_grupo.empty:
+        return []
+    d = df_grupo.copy()
+    d["_fn"] = d["Fecha"].map(_fecha_num)
+    jugado = d["Goles L"].notna() & d["Goles V"].notna()
+    fechas = sorted(d.loc[jugado, "_fn"].unique())
+
+    out = []
+    for fn in fechas:
+        # Todos los equipos del grupo, pero solo cuentan resultados hasta esta fecha
+        hasta = d.copy()
+        futuro = hasta["_fn"] > fn
+        hasta.loc[futuro, ["Goles L", "Goles V"]] = float("nan")
+        tabla = compute_standings(hasta, penal)
+        fila = tabla[tabla["Equipo"].str.contains(SPARTAN_NAME, regex=False)]
+        if fila.empty:
+            continue
+        fila = fila.iloc[0]
+
+        filas_f = d[d["_fn"] == fn]
+        punto = {"Fecha": _clean(filas_f["Fecha"].iloc[0]), "Pos": int(fila["Pos"]),
+                 "Pts": int(fila["Pts"]), "Res": "L", "Rival": None}
+        for _, r in filas_f.iterrows():
+            local, visita = _clean(r["Local"]), _clean(r["Visita"])
+            if SPARTAN_NAME not in local and SPARTAN_NAME not in visita:
+                continue
+            if _is_libre(local) or _is_libre(visita):
+                break
+            es_local = SPARTAN_NAME in local
+            punto["Rival"] = visita if es_local else local
+            if pd.notna(r["Goles L"]) and pd.notna(r["Goles V"]):
+                gf = int(r["Goles L"] if es_local else r["Goles V"])
+                gc = int(r["Goles V"] if es_local else r["Goles L"])
+                punto.update(GF=gf, GC=gc, Res="G" if gf > gc else ("E" if gf == gc else "P"))
+            else:
+                punto["Res"] = "-"
+            break
+        out.append(punto)
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -987,28 +1072,6 @@ def render_birthdays(cumples: list[dict]):
             f'<div class="birthday-date">{c["Dia"]} de {mes_nombre} · {c["Edad"]} años</div>'
             f'</div>'
         )
-    st.markdown(''.join(html_parts), unsafe_allow_html=True)
-
-
-def render_red_cards(df: pd.DataFrame):
-    df_rojas = df[df["TarjetasRojas"] > 0].copy()
-    df_rojas = df_rojas.sort_values("TarjetasRojas", ascending=False)
-
-    if df_rojas.empty:
-        st.info("No hay tarjetas rojas registradas.")
-        return
-
-    st.markdown("### 🟥 Tabla Disciplinaria")
-    st.caption(f"Jugadores con tarjetas rojas: {len(df_rojas)}")
-    st.markdown("")
-
-    html_parts = ['<table class="cards-table"><thead><tr>']
-    html_parts.append('<th>Jugador</th><th>Rojas</th>')
-    html_parts.append('</tr></thead><tbody>')
-    for _, row in df_rojas.iterrows():
-        html_parts.append(f'<tr><td>{row["NombreCompleto"]}</td>')
-        html_parts.append(f'<td class="cards-count">{int(row["TarjetasRojas"])}</td></tr>')
-    html_parts.append('</tbody></table>')
     st.markdown(''.join(html_parts), unsafe_allow_html=True)
 
 
@@ -1171,6 +1234,55 @@ def render_standings(tabla: pd.DataFrame, corte_pos: int | None = None,
         )
 
 
+def _spartan_match_detail(row, card_cls: str, card_inner: str) -> str:
+    """Tarjeta de un partido jugado de Spartan que se despliega al tocarla.
+    Muestra goles, asistencias y expulsiones de jugadores de Spartan."""
+    goles = _count_players(_clean(row.get("Goles Spartan", "")))
+    asist = _count_players(_clean(row.get("Asistencia Spartan", "")))
+    rojas = [p for p, _ in _count_players(_clean(row.get(COL_ROJAS, "")))]
+
+    is_local = SPARTAN_NAME in _clean(row["Local"])
+    gf = int(row["Goles L"] if is_local else row["Goles V"])
+    sin_detalle = gf - sum(n for _, n in goles)
+
+    def items(lista: list[tuple[str, int]]) -> str:
+        return "".join(
+            f'<div class="md-item"><span>{_nice_name(p)}</span><span class="md-count">{n}</span></div>'
+            for p, n in lista
+        )
+
+    body = '<div class="md-section"><div class="md-title">⚽ Goles</div>'
+    if goles:
+        body += items(goles)
+        if sin_detalle > 0:
+            body += f'<div class="md-note">{sin_detalle} gol{"es" if sin_detalle > 1 else ""} sin registrar</div>'
+    elif gf > 0:
+        body += '<div class="md-empty">Goleadores sin registrar</div>'
+    else:
+        body += '<div class="md-empty">Sin goles</div>'
+    body += '</div>'
+
+    body += '<div class="md-section"><div class="md-title">🎯 Asistencias</div>'
+    body += items(asist) if asist else '<div class="md-empty">Sin asistencias registradas</div>'
+    body += '</div>'
+
+    if rojas:
+        body += '<div class="md-section red"><div class="md-title">🟥 Expulsiones</div>'
+        body += "".join(f'<div class="md-item"><span>{_nice_name(p)}</span></div>' for p in rojas)
+        body += '</div>'
+
+    hint = "Ver detalle"
+    if rojas:
+        hint += f" · 🟥 {len(rojas)}"
+    hint += ' <span class="chev">▾</span>'
+
+    return (
+        f'<details class="match-detail"><summary>'
+        f'<div class="{card_cls}">{card_inner}<div class="detail-hint">{hint}</div></div>'
+        f'</summary><div class="match-detail-body">{body}</div></details>'
+    )
+
+
 def render_fixture(df: pd.DataFrame):
     if df.empty:
         st.info("Sin partidos cargados.")
@@ -1190,14 +1302,15 @@ def render_fixture(df: pd.DataFrame):
             played = gl != "-" and gv != "-"
             card_cls = "match-card spartan" if is_spartan else "match-card"
             score_cls = "score" if played else "score pending"
-            st.markdown(
-                f'<div class="{card_cls}">'
+            card_inner = (
                 f'<div class="team-local">{_hl(local)}</div>'
                 f'<div class="{score_cls}">{gl} · {gv}</div>'
                 f'<div class="team-visita">{_hl(visita)}</div>'
-                f'</div>',
-                unsafe_allow_html=True,
             )
+            if is_spartan and played:
+                st.markdown(_spartan_match_detail(row, card_cls, card_inner), unsafe_allow_html=True)
+            else:
+                st.markdown(f'<div class="{card_cls}">{card_inner}</div>', unsafe_allow_html=True)
         for eq in libres:
             if eq:
                 st.markdown(f'<div class="libre-line">Libre: {_hl(eq)}</div>', unsafe_allow_html=True)
@@ -1280,50 +1393,71 @@ def render_individuals(goleadores: pd.DataFrame, asistencias: pd.DataFrame):
         scorer_table(asistencias, "Asistencias")
 
 
-def render_evolution(played: list[dict], categoria: str):
-    if len(played) < 1:
+RES_COLOR = {"G": "#4ade80", "E": "#f5c518", "P": "#f87171", "L": "#9ca3af", "-": "#555555"}
+RES_LABEL = {"G": "Victoria", "E": "Empate", "P": "Derrota", "L": "Libre", "-": "Pendiente"}
+
+
+def render_evolution(evo: list[dict], played: list[dict], n_equipos: int, categoria: str):
+    """Gráfico de la posición de Spartan en la tabla, fecha a fecha, con los puntos entre paréntesis."""
+    if not evo:
         st.info("Spartan aún no tiene partidos jugados en esta fase.")
         return
 
-    fechas, pts = compute_evolution(played)
-    f_plot = ["Inicio"] + fechas
-    p_plot = [0] + pts
-    colores = [
-        "#4ade80" if m["Res"] == "G" else ("#f5c518" if m["Res"] == "E" else "#f87171")
-        for m in played
-    ]
+    x = [p["Fecha"] for p in evo]
+    y = [p["Pos"] for p in evo]
+    colores = [RES_COLOR[p["Res"]] for p in evo]
+    textos = [f"<b>{p['Pos']}°</b><br>({p['Pts']})" for p in evo]
+    hovers = []
+    for p in evo:
+        if p["Res"] in ("G", "E", "P"):
+            partido = f"vs {p['Rival']} {p['GF']}–{p['GC']} ({RES_LABEL[p['Res']]})"
+        elif p["Res"] == "-":
+            partido = f"vs {p['Rival']} (pendiente)"
+        else:
+            partido = "Fecha libre"
+        hovers.append(f"<b>{p['Fecha']}</b> · {partido}<br>Posición: {p['Pos']}° · {p['Pts']} pts")
 
+    n = max(n_equipos, max(y))
     fig = go.Figure()
     fig.add_trace(go.Scatter(
-        x=f_plot, y=p_plot,
-        fill="tozeroy", fillcolor="rgba(245,197,24,0.07)",
-        line=dict(width=0), showlegend=False, hoverinfo="skip",
-    ))
-    fig.add_trace(go.Scatter(
-        x=f_plot, y=p_plot,
+        x=x, y=y,
         mode="lines+markers+text",
         line=dict(color="#f5c518", width=3),
-        marker=dict(size=13, color=["#444"] + colores, line=dict(color="#0b0b0b", width=2)),
-        text=[""] + [str(p) for p in pts],
+        marker=dict(size=13, color=colores, line=dict(color="#0b0b0b", width=2)),
+        text=textos,
         textposition="top center",
-        textfont=dict(color="#f5c518", size=13),
-        hovertemplate="<b>%{x}</b><br>Pts acumulados: %{y}<extra></extra>",
-        name="Puntos",
+        textfont=dict(color="#f5c518", size=11),
+        hovertext=hovers,
+        hovertemplate="%{hovertext}<extra></extra>",
+        cliponaxis=False,
+        name="Posición",
     ))
     fig.update_layout(
-        title=dict(text=f"📈 Evolución de Puntos — {categoria}", font=dict(color="#f5c518", size=14), x=0.5),
+        title=dict(text=f"📈 Posición en la tabla<br><span style='font-size:11px;color:#999'>{categoria}</span>",
+                   font=dict(color="#f5c518", size=14), x=0.5, xanchor="center"),
         paper_bgcolor="#0b0b0b", plot_bgcolor="#0b0b0b",
         font=dict(color="#cccccc"),
         xaxis=dict(showgrid=False, tickfont=dict(size=11)),
-        yaxis=dict(showgrid=True, gridcolor="#1e1e1e", tickfont=dict(size=11), dtick=1, rangemode="tozero"),
-        margin=dict(l=20, r=20, t=50, b=30),
-        height=300, showlegend=False,
+        yaxis=dict(
+            showgrid=True, gridcolor="#1e1e1e", tickfont=dict(size=11),
+            tickmode="array", tickvals=list(range(1, n + 1)),
+            ticktext=[f"{i}°" for i in range(1, n + 1)],
+            range=[n + 0.5, 0.2],  # 1° arriba
+            zeroline=False,
+        ),
+        margin=dict(l=20, r=20, t=60, b=30),
+        height=340, showlegend=False,
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
 
+    leyenda = '<span>🟢 Victoria</span><span>🟡 Empate</span><span>🔴 Derrota</span>'
+    if any(p["Res"] == "L" for p in evo):
+        leyenda += '<span>⚪ Libre</span>'
     st.markdown(
-        '<div style="display:flex;gap:16px;justify-content:center;margin-bottom:12px;font-size:.78rem;">'
-        '<span>🟢 Victoria</span><span>🟡 Empate</span><span>🔴 Derrota</span></div>',
+        '<div style="display:flex;gap:16px;justify-content:center;margin-bottom:4px;font-size:.78rem;flex-wrap:wrap;">'
+        f'{leyenda}</div>'
+        '<div style="text-align:center;color:#777;font-size:.72rem;margin-bottom:12px;">'
+        'Posición después de cada fecha · entre paréntesis, puntos acumulados</div>',
         unsafe_allow_html=True,
     )
 
@@ -1535,10 +1669,7 @@ def render_estadisticas_tab(df_all: pd.DataFrame, serie: str, etapa: str,
     # Una tabla por grupo (Fase Regular de la 45 = Grupo A y Grupo B)
     tablas: dict[str, pd.DataFrame] = {}
     for g in grupos:
-        penal = dict(penalizaciones.get(g, {}))
-        if etapa == ETAPA_REGULAR and g != "Regular":
-            penal = {**penalizaciones.get("Regular", {}), **penal}
-        tablas[g] = compute_standings(df_etapa[df_etapa["Fase"] == g], penal)
+        tablas[g] = compute_standings(df_etapa[df_etapa["Fase"] == g], penal_de_grupo(penalizaciones, etapa, g))
 
     # El grupo de Spartan va primero
     grupo_spartan = next(
@@ -1590,7 +1721,15 @@ def render_estadisticas_tab(df_all: pd.DataFrame, serie: str, etapa: str,
         gol, asist = compute_individual_stats(df_all)
         render_individuals(gol, asist)
     with sub_tabs[3]:
-        render_evolution(played_etapa, f"Serie {serie} · {etapa_label(etapa)}")
+        if grupo_spartan:
+            evo = compute_position_evolution(
+                df_etapa[df_etapa["Fase"] == grupo_spartan],
+                penal_de_grupo(penalizaciones, etapa, grupo_spartan),
+            )
+            render_evolution(evo, played_etapa, len(tablas[grupo_spartan]),
+                             f"Serie {serie} · {etapa_label(etapa)}")
+        else:
+            st.info("Spartan no disputa esta fase.")
     with sub_tabs[4]:
         render_upcoming(upcoming_all)
 
@@ -1662,8 +1801,8 @@ def main():
         )
         st.markdown('</div>', unsafe_allow_html=True)
 
-    # 5 Tabs principales
-    main_tabs = st.tabs(["📊 Estadísticas", "👥 Plantel", "🎂 Cumpleaños", "🟥 Tarjetas", "📜 Histórico"])
+    # 4 Tabs principales (las expulsiones ahora se ven en el detalle de cada partido del Fixture)
+    main_tabs = st.tabs(["📊 Estadísticas", "👥 Plantel", "🎂 Cumpleaños", "📜 Histórico"])
 
     with main_tabs[0]:
         if not df_resultados.empty:
@@ -1685,12 +1824,6 @@ def main():
             st.info("No hay datos de plantel para mostrar cumpleaños.")
 
     with main_tabs[3]:
-        if not df_players.empty:
-            render_red_cards(df_players)
-        else:
-            st.info("No hay datos de jugadores para esta serie.")
-
-    with main_tabs[4]:
         render_historico_tab(serie)
 
     # Footer
